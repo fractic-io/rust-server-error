@@ -9,8 +9,8 @@
 //! are the ones no display hook can report.
 
 use std::{
-    panic::{Location, PanicHookInfo},
-    sync::OnceLock,
+    panic::{self, Location, PanicHookInfo},
+    sync::{Arc, OnceLock},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -148,6 +148,31 @@ pub fn install_error_sink(sink: ErrorSink) -> bool {
     SINK.set(sink).is_ok()
 }
 
+/// Hands every error and panic of the process from now on to `write`, as an
+/// `ErrorRecord` stamped with `origin`: installs the sink, and a panic hook
+/// that writes the panic's record before running the hook it replaces. When a
+/// sink is installed already, nothing changes. `write` runs inside the sink,
+/// so it must not construct a `ServerError`.
+pub fn install_error_records(
+    origin: ErrorOrigin,
+    write: impl Fn(ErrorRecord) + Send + Sync + 'static,
+) {
+    let write = Arc::new(write);
+    let installed = install_error_sink(Box::new({
+        let write = write.clone();
+        let origin = origin.clone();
+        move |event| write(ErrorRecord::from_event(&event, &origin))
+    }));
+    if !installed {
+        return;
+    }
+    let previous = panic::take_hook();
+    panic::set_hook(Box::new(move |info| {
+        write(ErrorRecord::from_panic(info, &origin));
+        previous(info);
+    }));
+}
+
 /// Called by the error-defining macros (`define_server_error!` here,
 /// `define_cli_error!` in `fractic-cli-scaffolding`). Not for direct use.
 #[doc(hidden)]
@@ -201,7 +226,7 @@ impl ErrorRecord {
         }
     }
 
-    /// A record for a panic, for a `std::panic::set_hook` hook.
+    /// A record for a panic, from inside a panic hook.
     pub fn from_panic(info: &PanicHookInfo<'_>, origin: &ErrorOrigin) -> Self {
         let payload = info.payload();
         let message = payload
@@ -315,12 +340,9 @@ mod tests {
         SEEN.get_or_init(|| {
             let seen: Seen = Default::default();
             let sink_seen = seen.clone();
-            install_error_sink(Box::new(move |event| {
-                sink_seen
-                    .lock()
-                    .unwrap()
-                    .push(ErrorRecord::from_event(&event, &origin()));
-            }));
+            install_error_records(origin(), move |record| {
+                sink_seen.lock().unwrap().push(record);
+            });
             seen
         })
         .clone()
@@ -386,20 +408,35 @@ mod tests {
     }
 
     #[test]
-    fn panic_records_carry_the_payload_and_location() {
-        let (tx, rx) = std::sync::mpsc::channel();
-        let previous = std::panic::take_hook();
-        std::panic::set_hook(Box::new(move |info| {
-            let _ = tx.send(ErrorRecord::from_panic(info, &origin()));
-        }));
+    fn panics_are_recorded() {
+        let seen = seen();
         let result = std::panic::catch_unwind(|| panic!("boom {}", 42));
-        std::panic::set_hook(previous);
         assert!(result.is_err());
-        let record = rx.recv().unwrap();
-        assert_eq!(record.fingerprint, PANIC_FINGERPRINT);
+        let record = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|r| r.fingerprint == PANIC_FINGERPRINT && r.message == "boom 42")
+            .cloned()
+            .expect("panic recorded");
         assert_eq!(record.kind, "critical");
-        assert_eq!(record.message, "boom 42");
+        assert_eq!(record.source, "test");
         assert!(record.location.as_deref().unwrap().starts_with(file!()));
+    }
+
+    #[test]
+    fn a_second_installation_changes_nothing() {
+        let seen = seen();
+        let other: Seen = Default::default();
+        let other_seen = other.clone();
+        install_error_records(origin(), move |record| {
+            other_seen.lock().unwrap().push(record);
+        });
+        let _e = SinkUser::new();
+        let _ = std::panic::catch_unwind(|| panic!("after a second installation"));
+        assert!(other.lock().unwrap().is_empty());
+        find(&seen, "::SinkUser");
     }
 
     #[test]
