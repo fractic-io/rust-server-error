@@ -42,9 +42,8 @@ pub struct ErrorEvent<'a> {
     pub context: &'a str,
 }
 
-/// What kind of error a record is, which decides how it is triaged. A
-/// `ServerError`'s kind follows from its tag and behaviour (`ErrorKind::of`);
-/// a CLI error of `fractic-cli-scaffolding` is `User` or `Internal`.
+/// The kind of error a record holds, written in lowercase. A `ServerError`'s
+/// kind follows from its tag and behaviour (`ErrorKind::of`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ErrorKind {
