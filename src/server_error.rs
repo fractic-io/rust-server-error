@@ -1,13 +1,15 @@
 use colored::Colorize as _;
 
+/// How an API answers a request that ends in the error.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ServerErrorBehaviour {
+    /// The client gets the error's message.
     ForwardToClient,
-    LogWarningForwardToClient,
-    LogErrorForwardToClient,
-    LogWarningSendFixedMsgToClient(&'static str),
-    LogErrorSendFixedMsgToClient(&'static str),
+    /// The client gets this fixed message instead of the error's.
+    SendFixedMsgToClient(&'static str),
+    /// A 500 with a fixed message.
     ReturnInternalServerError,
+    /// A 401 with a fixed message.
     ReturnUnauthorized,
 }
 
@@ -137,7 +139,7 @@ mod tests {
 
         assert_eq!(
             error.behaviour(),
-            ServerErrorBehaviour::LogErrorSendFixedMsgToClient(CLIENT_ERROR_MSG)
+            ServerErrorBehaviour::SendFixedMsgToClient(CLIENT_ERROR_MSG)
         );
         assert_eq!(error.tag(), ServerErrorTag::None);
     }
@@ -175,10 +177,7 @@ mod tests {
         assert!(error_str.contains("User error occurred."));
         assert!(!error_str.contains("debug info"));
 
-        assert_eq!(
-            error.behaviour(),
-            ServerErrorBehaviour::LogWarningForwardToClient
-        );
+        assert_eq!(error.behaviour(), ServerErrorBehaviour::ForwardToClient);
         assert_eq!(error.tag(), ServerErrorTag::None);
     }
 
@@ -198,10 +197,7 @@ mod tests {
             .contains("Temporary issue: network outage, retry after 30 seconds by reconnect."));
         assert!(!error_str.contains("debug info"));
 
-        assert_eq!(
-            error.behaviour(),
-            ServerErrorBehaviour::LogWarningForwardToClient
-        );
+        assert_eq!(error.behaviour(), ServerErrorBehaviour::ForwardToClient);
         assert_eq!(error.tag(), ServerErrorTag::None);
     }
 }

@@ -142,7 +142,7 @@ macro_rules! define_client_error {
             // issue with client code (not server code), so use less expensive
             // context.
             $crate::ServerErrorContext::Partial,
-            $crate::ServerErrorBehaviour::LogErrorSendFixedMsgToClient($crate::CLIENT_ERROR_MSG),
+            $crate::ServerErrorBehaviour::SendFixedMsgToClient($crate::CLIENT_ERROR_MSG),
             $crate::ServerErrorTag::None
         );
     };
@@ -180,7 +180,7 @@ macro_rules! define_user_error {
             // This error type is usually not indicative of an error with the
             // code, so use less expensive context.
             $crate::ServerErrorContext::Partial,
-            $crate::ServerErrorBehaviour::LogWarningForwardToClient,
+            $crate::ServerErrorBehaviour::ForwardToClient,
             $crate::ServerErrorTag::None
         );
     };
@@ -199,7 +199,7 @@ macro_rules! define_temporary_error {
             // This error type is usually not indicative of an error with the
             // code, so use less expensive context.
             $crate::ServerErrorContext::Partial,
-            $crate::ServerErrorBehaviour::LogWarningForwardToClient,
+            $crate::ServerErrorBehaviour::ForwardToClient,
             $crate::ServerErrorTag::None
         );
     };

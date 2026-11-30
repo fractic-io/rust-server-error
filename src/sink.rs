@@ -42,39 +42,29 @@ pub struct ErrorEvent<'a> {
     pub context: &'a str,
 }
 
-/// The classification carried by the defining macro; `Cli` is a failure in
-/// a `fractic-cli-scaffolding` CLI's own flows (a local I/O error, a prompt
-/// that could not run), which has no server behaviour.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// What kind of error a record is, which decides how it is triaged. A
+/// `ServerError`'s kind follows from its tag and behaviour (`ErrorKind::of`);
+/// a CLI error of `fractic-cli-scaffolding` is `User` or `Internal`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum ErrorKind {
     Critical,
     Internal,
     Client,
     Sensitive,
     User,
-    Cli,
 }
 
 impl ErrorKind {
     pub fn of(error: &dyn ServerErrorTrait) -> Self {
         match (error.tag(), error.behaviour()) {
             (ServerErrorTag::Critical, _) => Self::Critical,
-            (_, ServerErrorBehaviour::ReturnInternalServerError) => Self::Internal,
-            (_, ServerErrorBehaviour::ReturnUnauthorized) => Self::Sensitive,
-            (_, ServerErrorBehaviour::LogErrorSendFixedMsgToClient(_))
-            | (_, ServerErrorBehaviour::LogErrorForwardToClient) => Self::Client,
-            _ => Self::User,
-        }
-    }
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Critical => "critical",
-            Self::Internal => "internal",
-            Self::Client => "client",
-            Self::Sensitive => "sensitive",
-            Self::User => "user",
-            Self::Cli => "cli",
+            (ServerErrorTag::None, ServerErrorBehaviour::ReturnInternalServerError) => {
+                Self::Internal
+            }
+            (ServerErrorTag::None, ServerErrorBehaviour::ReturnUnauthorized) => Self::Sensitive,
+            (ServerErrorTag::None, ServerErrorBehaviour::SendFixedMsgToClient(_)) => Self::Client,
+            (ServerErrorTag::None, ServerErrorBehaviour::ForwardToClient) => Self::User,
         }
     }
 }
@@ -113,7 +103,7 @@ pub struct ErrorRecord {
     /// sink of a process that serves requests sets it on each record.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request: Option<String>,
-    pub kind: String,
+    pub kind: ErrorKind,
     pub fingerprint: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub template: Option<String>,
@@ -191,7 +181,7 @@ impl ErrorRecord {
             entry: origin.entry.clone(),
             version: origin.version.clone(),
             request: None,
-            kind: event.kind.as_str().to_owned(),
+            kind: event.kind,
             fingerprint: event.fingerprint.to_owned(),
             template: Some(event.template.to_owned()),
             message: truncate(event.message, MAX_MESSAGE_CHARS),
@@ -217,7 +207,7 @@ impl ErrorRecord {
             entry: origin.entry.clone(),
             version: origin.version.clone(),
             request: None,
-            kind: ErrorKind::Critical.as_str().to_owned(),
+            kind: ErrorKind::Critical,
             fingerprint: PANIC_FINGERPRINT.to_owned(),
             template: None,
             message: truncate(&message, MAX_MESSAGE_CHARS),
@@ -231,14 +221,8 @@ impl ErrorRecord {
 
     /// The record as one JSON line (no trailing newline).
     pub fn to_json_line(&self) -> String {
-        serde_json::to_string(self).unwrap_or_else(|_| {
-            // Only unpaired surrogates or similar could fail here; keep the
-            // fingerprint rather than lose the record.
-            format!(
-                r#"{{"v":{},"ts":"{}","source":"{}","kind":"{}","fingerprint":"{}","message":"unserializable record"}}"#,
-                self.v, self.ts, self.source, self.kind, self.fingerprint
-            )
-        })
+        // Serialising strings, numbers and a unit enum into JSON cannot fail.
+        serde_json::to_string(self).unwrap_or_default()
     }
 }
 
@@ -291,7 +275,10 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use super::*;
-    use crate::{define_internal_error, define_sensitive_error, define_user_error};
+    use crate::{
+        define_client_error, define_critical_error, define_internal_error, define_sensitive_error,
+        define_temporary_error, define_user_error,
+    };
 
     define_internal_error!(SinkInternal, "Sink failed: {what}.", { what: &str });
     define_user_error!(SinkUser, "Nothing to do.");
@@ -349,7 +336,7 @@ mod tests {
             "fractic_server_error::sink::tests::SinkInternal"
         );
         assert_eq!(internal.template.as_deref(), Some("Sink failed: {what}."));
-        assert_eq!(internal.kind, "internal");
+        assert_eq!(internal.kind, ErrorKind::Internal);
         assert_eq!(internal.message, "Sink failed: io.");
         assert_eq!(internal.debug.as_deref(), Some("\"cause\""));
         assert_eq!(
@@ -358,7 +345,7 @@ mod tests {
         );
         assert_eq!(internal.source, "test");
         assert_eq!(internal.env.as_deref(), Some("sandbox"));
-        assert_eq!(find(&seen, "::SinkUser").kind, "user");
+        assert_eq!(find(&seen, "::SinkUser").kind, ErrorKind::User);
     }
 
     #[test]
@@ -366,7 +353,7 @@ mod tests {
         let seen = seen();
         let _e = SinkSensitive::with_debug(&"token=abc");
         let sensitive = find(&seen, "::SinkSensitive");
-        assert_eq!(sensitive.kind, "sensitive");
+        assert_eq!(sensitive.kind, ErrorKind::Sensitive);
         assert_eq!(sensitive.debug, None);
         assert_eq!(sensitive.backtrace, None);
         assert!(sensitive.location.is_some());
@@ -386,6 +373,32 @@ mod tests {
     }
 
     #[test]
+    fn each_macro_records_its_kind_in_lowercase() {
+        define_critical_error!(KindCritical, "Impossible.");
+        define_client_error!(KindClient, "Bad request.");
+        define_temporary_error!(KindTemporary, "Try later.");
+        let seen = seen();
+        let _e = (
+            KindCritical::new(),
+            SinkInternal::new("disk"),
+            KindClient::new(),
+            SinkSensitive::new(),
+            SinkUser::new(),
+            KindTemporary::new(),
+        );
+        let kind_of = |suffix: &str| {
+            let line = find(&seen, suffix).to_json_line();
+            serde_json::from_str::<serde_json::Value>(&line).unwrap()["kind"].clone()
+        };
+        assert_eq!(kind_of("::KindCritical"), "critical");
+        assert_eq!(kind_of("::SinkInternal"), "internal");
+        assert_eq!(kind_of("::KindClient"), "client");
+        assert_eq!(kind_of("::SinkSensitive"), "sensitive");
+        assert_eq!(kind_of("::SinkUser"), "user");
+        assert_eq!(kind_of("::KindTemporary"), "user");
+    }
+
+    #[test]
     fn panic_records_carry_the_payload_and_location() {
         let (tx, rx) = std::sync::mpsc::channel();
         let previous = std::panic::take_hook();
@@ -397,7 +410,7 @@ mod tests {
         assert!(result.is_err());
         let record = rx.recv().unwrap();
         assert_eq!(record.fingerprint, PANIC_FINGERPRINT);
-        assert_eq!(record.kind, "critical");
+        assert_eq!(record.kind, ErrorKind::Critical);
         assert_eq!(record.message, "boom 42");
         assert!(record.location.as_deref().unwrap().starts_with(file!()));
     }
