@@ -17,10 +17,12 @@ macro_rules! define_server_error {
 
         impl $name {
             /// Stable grouping key: `module_path!()::TypeName`.
-            #[allow(dead_code)]
             pub const FINGERPRINT: &str = concat!(module_path!(), "::", stringify!($name));
 
-            #[allow(dead_code)]
+            #[allow(
+                dead_code,
+                reason = "every error gets both constructors and may be built with only one"
+            )]
             #[allow(
                 clippy::new_ret_no_self,
                 reason = "callers rely on `new` returning the boxed `ServerError`"
@@ -45,7 +47,10 @@ macro_rules! define_server_error {
                 Box::new(error)
             }
 
-            #[allow(dead_code)]
+            #[allow(
+                dead_code,
+                reason = "every error gets both constructors and may be built with only one"
+            )]
             #[track_caller]
             pub fn with_debug<D>(
                 $($arg: $argtype,)*

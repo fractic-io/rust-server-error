@@ -88,15 +88,15 @@ pub struct ErrorOrigin {
     pub source: String,
     /// `sandbox`, `staging` or `production`.
     pub env: Option<String>,
-    /// The entry point the process runs from (`interactive`, `harness`, a
-    /// Lambda's function name, an app's name).
+    /// The process's entry point (a binary's mode, a Lambda's function
+    /// name).
     pub entry: Option<String>,
     pub version: Option<String>,
 }
 
 /// One tracked error, as every source writes it: a JSON object per line in a
 /// CloudWatch log group, with the same keys whether it came from a Rust
-/// process, a Lambda or the app. `v` is the envelope version.
+/// process, a Lambda or a client. `v` is the envelope version.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ErrorRecord {
     pub v: u8,
@@ -256,14 +256,7 @@ impl ErrorRecord {
 
     /// The record as one JSON line (no trailing newline).
     pub fn to_json_line(&self) -> String {
-        serde_json::to_string(self).unwrap_or_else(|_| {
-            // Only unpaired surrogates or similar could fail here; keep the
-            // fingerprint rather than lose the record.
-            format!(
-                r#"{{"v":{},"ts":"{}","source":"{}","kind":"{}","fingerprint":"{}","message":"unserializable record"}}"#,
-                self.v, self.ts, self.source, self.kind, self.fingerprint
-            )
-        })
+        serde_json::to_string(self).unwrap_or_default()
     }
 }
 
