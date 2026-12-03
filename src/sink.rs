@@ -9,7 +9,8 @@
 //! are the ones no display hook can report.
 
 use std::{
-    panic::{Location, PanicHookInfo},
+    cell::Cell,
+    panic::{self, Location, PanicHookInfo},
     sync::OnceLock,
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -20,27 +21,6 @@ use crate::{ServerErrorBehaviour, ServerErrorTag, ServerErrorTrait};
 
 // Definitions.
 // ----------------------------------------------------------------------------
-
-/// What the sink sees: the parts of the error being built, borrowed; copy
-/// out what must outlive the call (`ErrorRecord::from_event` does). Plain
-/// fields rather than the error trait object, so the CLI error family of
-/// `fractic-cli-scaffolding` reports through the same sink.
-#[derive(Debug, Clone, Copy)]
-pub struct ErrorEvent<'a> {
-    /// `module_path!()::TypeName` of the error struct: the grouping key
-    /// across runs, versions and machines.
-    pub fingerprint: &'a str,
-    /// The unformatted message template, for grouping and triage.
-    pub template: &'a str,
-    pub kind: ErrorKind,
-    /// Where the constructor was called.
-    pub location: &'a Location<'a>,
-    pub message: &'a str,
-    pub debug: Option<&'a str>,
-    /// The error's captured context: `file; line;`, a backtrace, or
-    /// `OMITTED`.
-    pub context: &'a str,
-}
 
 /// The classification carried by the defining macro; `Cli` is a failure in
 /// a `fractic-cli-scaffolding` CLI's own flows (a local I/O error, a prompt
@@ -78,8 +58,6 @@ impl ErrorKind {
         }
     }
 }
-
-pub type ErrorSink = Box<dyn Fn(ErrorEvent<'_>) + Send + Sync + 'static>;
 
 /// Where records come from: the same for every record of a process.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -140,12 +118,31 @@ const MAX_BACKTRACE_CHARS: usize = 4000;
 // Public interface.
 // ----------------------------------------------------------------------------
 
-static SINK: OnceLock<ErrorSink> = OnceLock::new();
-
-/// Installs the process-wide sink. A second call is ignored and returns
-/// `false`; the first sink stays.
-pub fn install_error_sink(sink: ErrorSink) -> bool {
-    SINK.set(sink).is_ok()
+/// Installs the process-wide sink: from now on, every error constructed and
+/// every panic reaches `write` as an `ErrorRecord` stamped with `origin`. The
+/// panic hook it sets runs the hook it replaces after writing. A second call
+/// changes nothing. An error or panic raised inside `write` is dropped, not
+/// handed to `write` again.
+pub fn install_error_sink(
+    origin: ErrorOrigin,
+    write: impl Fn(ErrorRecord) + Send + Sync + 'static,
+) {
+    if SINK
+        .set(Sink {
+            origin,
+            write: Box::new(write),
+        })
+        .is_err()
+    {
+        return;
+    }
+    let previous = panic::take_hook();
+    panic::set_hook(Box::new(move |info| {
+        if let Some(sink) = SINK.get() {
+            unless_recording(|| (sink.write)(ErrorRecord::from_panic(info, &sink.origin)));
+        }
+        previous(info);
+    }));
 }
 
 /// Called by the error-defining macros (`define_server_error!` here,
@@ -161,7 +158,7 @@ pub fn __report(
     context: &str,
 ) {
     if let Some(sink) = SINK.get() {
-        sink(ErrorEvent {
+        let event = ErrorEvent {
             fingerprint,
             template,
             kind,
@@ -169,12 +166,13 @@ pub fn __report(
             message,
             debug,
             context,
-        });
+        };
+        unless_recording(|| (sink.write)(ErrorRecord::from_event(&event, &sink.origin)));
     }
 }
 
 impl ErrorRecord {
-    pub fn from_event(event: &ErrorEvent<'_>, origin: &ErrorOrigin) -> Self {
+    fn from_event(event: &ErrorEvent<'_>, origin: &ErrorOrigin) -> Self {
         let location = format!("{}:{}", event.location.file(), event.location.line());
         let plain_context = format!("{}; {};", event.location.file(), event.location.line());
         let backtrace = (event.context != "OMITTED" && event.context != plain_context)
@@ -201,8 +199,7 @@ impl ErrorRecord {
         }
     }
 
-    /// A record for a panic, for a `std::panic::set_hook` hook.
-    pub fn from_panic(info: &PanicHookInfo<'_>, origin: &ErrorOrigin) -> Self {
+    fn from_panic(info: &PanicHookInfo<'_>, origin: &ErrorOrigin) -> Self {
         let payload = info.payload();
         let message = payload
             .downcast_ref::<&str>()
@@ -235,8 +232,59 @@ impl ErrorRecord {
     }
 }
 
+// Internal.
+// ----------------------------------------------------------------------------
+
+/// The parts of an error being built, as `__report` receives them: plain
+/// fields rather than the error trait object, so the CLI error family of
+/// `fractic-cli-scaffolding` reports through the same sink.
+struct ErrorEvent<'a> {
+    /// `module_path!()::TypeName` of the error struct: the grouping key
+    /// across runs, versions and machines.
+    fingerprint: &'a str,
+    /// The unformatted message template, for grouping and triage.
+    template: &'a str,
+    kind: ErrorKind,
+    /// Where the constructor was called.
+    location: &'a Location<'a>,
+    message: &'a str,
+    debug: Option<&'a str>,
+    /// The error's captured context: `file; line;`, a backtrace, or
+    /// `OMITTED`.
+    context: &'a str,
+}
+
+struct Sink {
+    origin: ErrorOrigin,
+    write: Box<dyn Fn(ErrorRecord) + Send + Sync>,
+}
+
+static SINK: OnceLock<Sink> = OnceLock::new();
+
 // Helpers.
 // ----------------------------------------------------------------------------
+
+thread_local! {
+    static RECORDING: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Runs `record` unless this thread is already recording. An error or panic
+/// raised while a record is written is dropped: recording it would call the
+/// writer again, inside itself, and wait forever on a lock the writer holds.
+/// A panic hook runs before unwinding, so the flag is still set there.
+fn unless_recording(record: impl FnOnce()) {
+    struct Done;
+    impl Drop for Done {
+        fn drop(&mut self) {
+            RECORDING.set(false);
+        }
+    }
+    if RECORDING.replace(true) {
+        return;
+    }
+    let _done = Done;
+    record();
+}
 
 fn truncate(s: &str, max_chars: usize) -> String {
     match s.char_indices().nth(max_chars) {
@@ -308,24 +356,27 @@ mod tests {
         SEEN.get_or_init(|| {
             let seen: Seen = Default::default();
             let sink_seen = seen.clone();
-            install_error_sink(Box::new(move |event| {
-                sink_seen
-                    .lock()
-                    .unwrap()
-                    .push(ErrorRecord::from_event(&event, &origin()));
-            }));
+            install_error_sink(origin(), move |record| {
+                sink_seen.lock().unwrap().push(record);
+            });
             seen
         })
         .clone()
     }
 
-    fn find(seen: &Seen, suffix: &str) -> ErrorRecord {
+    /// The newest record that matches. The lock is released before a miss
+    /// panics: the panic hook writes to `seen` too.
+    fn latest(seen: &Seen, matches: impl Fn(&ErrorRecord) -> bool) -> Option<ErrorRecord> {
         seen.lock()
             .unwrap()
             .iter()
             .rev()
-            .find(|r| r.fingerprint.ends_with(suffix))
+            .find(|r| matches(r))
             .cloned()
+    }
+
+    fn find(seen: &Seen, suffix: &str) -> ErrorRecord {
+        latest(seen, |r| r.fingerprint.ends_with(suffix))
             .unwrap_or_else(|| panic!("no record for {suffix}"))
     }
 
@@ -379,20 +430,46 @@ mod tests {
     }
 
     #[test]
-    fn panic_records_carry_the_payload_and_location() {
-        let (tx, rx) = std::sync::mpsc::channel();
-        let previous = std::panic::take_hook();
-        std::panic::set_hook(Box::new(move |info| {
-            let _ = tx.send(ErrorRecord::from_panic(info, &origin()));
-        }));
+    fn panics_are_recorded() {
+        let seen = seen();
         let result = std::panic::catch_unwind(|| panic!("boom {}", 42));
-        std::panic::set_hook(previous);
         assert!(result.is_err());
-        let record = rx.recv().unwrap();
-        assert_eq!(record.fingerprint, PANIC_FINGERPRINT);
+        let record = latest(&seen, |r| {
+            r.fingerprint == PANIC_FINGERPRINT && r.message == "boom 42"
+        })
+        .expect("panic recorded");
         assert_eq!(record.kind, "critical");
-        assert_eq!(record.message, "boom 42");
+        assert_eq!(record.source, "test");
         assert!(record.location.as_deref().unwrap().starts_with(file!()));
+    }
+
+    #[test]
+    fn a_second_installation_changes_nothing() {
+        let seen = seen();
+        let other: Seen = Default::default();
+        let other_seen = other.clone();
+        install_error_sink(origin(), move |record| {
+            other_seen.lock().unwrap().push(record);
+        });
+        let _e = SinkUser::new();
+        let _ = std::panic::catch_unwind(|| panic!("after a second installation"));
+        assert!(other.lock().unwrap().is_empty());
+        find(&seen, "::SinkUser");
+    }
+
+    #[test]
+    fn what_a_writer_raises_is_not_recorded() {
+        let seen = seen();
+        let result = std::panic::catch_unwind(|| {
+            unless_recording(|| {
+                let _e = SinkInternal::new("inside a writer");
+                panic!("inside a writer");
+            })
+        });
+        assert!(result.is_err());
+        assert!(latest(&seen, |r| r.message.contains("inside a writer")).is_none());
+        let _e = SinkInternal::new("after a writer");
+        assert!(latest(&seen, |r| r.message == "Sink failed: after a writer.").is_some());
     }
 
     #[test]

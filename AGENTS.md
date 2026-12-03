@@ -17,9 +17,8 @@ context capture), `standard_errors.rs` (`CriticalError`,
   these) and the AWS wrappers.
 - New entries in `standard_errors.rs` only when truly generic; domain errors
   belong in the crate that raises them.
-- Binaries install the sink (`install_error_sink`), libraries never do. Code
-  that runs inside a sink must not construct a `ServerError`: the constructor
-  would call the sink again.
+- Binaries install the sink (`install_error_sink`), libraries never do. It
+  records panics too, through a panic hook it chains.
 - `ErrorRecord`'s keys are a wire format that readers and writers outside
   Rust share: add keys rather than rename them, and bump
   `ERROR_RECORD_VERSION` when a key changes meaning.
