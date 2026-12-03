@@ -9,6 +9,7 @@
 //! are the ones no display hook can report.
 
 use std::{
+    cell::Cell,
     panic::{self, Location, PanicHookInfo},
     sync::{Arc, OnceLock},
     time::{SystemTime, UNIX_EPOCH},
@@ -151,8 +152,8 @@ pub fn install_error_sink(sink: ErrorSink) -> bool {
 /// Hands every error and panic of the process from now on to `write`, as an
 /// `ErrorRecord` stamped with `origin`: installs the sink, and a panic hook
 /// that writes the panic's record before running the hook it replaces. When a
-/// sink is installed already, nothing changes. `write` runs inside the sink,
-/// so it must not construct a `ServerError`.
+/// sink is installed already, nothing changes. An error or panic raised
+/// inside `write` is dropped, not handed to `write` again.
 pub fn install_error_records(
     origin: ErrorOrigin,
     write: impl Fn(ErrorRecord) + Send + Sync + 'static,
@@ -168,7 +169,7 @@ pub fn install_error_records(
     }
     let previous = panic::take_hook();
     panic::set_hook(Box::new(move |info| {
-        write(ErrorRecord::from_panic(info, &origin));
+        unless_recording(|| write(ErrorRecord::from_panic(info, &origin)));
         previous(info);
     }));
 }
@@ -186,14 +187,16 @@ pub fn __report(
     context: &str,
 ) {
     if let Some(sink) = SINK.get() {
-        sink(ErrorEvent {
-            fingerprint,
-            template,
-            kind,
-            location,
-            message,
-            debug,
-            context,
+        unless_recording(|| {
+            sink(ErrorEvent {
+                fingerprint,
+                template,
+                kind,
+                location,
+                message,
+                debug,
+                context,
+            })
         });
     }
 }
@@ -262,6 +265,28 @@ impl ErrorRecord {
 
 // Helpers.
 // ----------------------------------------------------------------------------
+
+thread_local! {
+    static RECORDING: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Runs `record` unless this thread is already recording. An error or panic
+/// raised while a record is written is dropped: recording it would call the
+/// writer again, inside itself, and wait forever on a lock the writer holds.
+/// A panic hook runs before unwinding, so the flag is still set there.
+fn unless_recording(record: impl FnOnce()) {
+    struct Done;
+    impl Drop for Done {
+        fn drop(&mut self) {
+            RECORDING.set(false);
+        }
+    }
+    if RECORDING.replace(true) {
+        return;
+    }
+    let _done = Done;
+    record();
+}
 
 fn truncate(s: &str, max_chars: usize) -> String {
     match s.char_indices().nth(max_chars) {
@@ -341,13 +366,19 @@ mod tests {
         .clone()
     }
 
-    fn find(seen: &Seen, suffix: &str) -> ErrorRecord {
+    /// The newest record that matches. The lock is released before a miss
+    /// panics: the panic hook writes to `seen` too.
+    fn latest(seen: &Seen, matches: impl Fn(&ErrorRecord) -> bool) -> Option<ErrorRecord> {
         seen.lock()
             .unwrap()
             .iter()
             .rev()
-            .find(|r| r.fingerprint.ends_with(suffix))
+            .find(|r| matches(r))
             .cloned()
+    }
+
+    fn find(seen: &Seen, suffix: &str) -> ErrorRecord {
+        latest(seen, |r| r.fingerprint.ends_with(suffix))
             .unwrap_or_else(|| panic!("no record for {suffix}"))
     }
 
@@ -405,14 +436,10 @@ mod tests {
         let seen = seen();
         let result = std::panic::catch_unwind(|| panic!("boom {}", 42));
         assert!(result.is_err());
-        let record = seen
-            .lock()
-            .unwrap()
-            .iter()
-            .rev()
-            .find(|r| r.fingerprint == PANIC_FINGERPRINT && r.message == "boom 42")
-            .cloned()
-            .expect("panic recorded");
+        let record = latest(&seen, |r| {
+            r.fingerprint == PANIC_FINGERPRINT && r.message == "boom 42"
+        })
+        .expect("panic recorded");
         assert_eq!(record.kind, "critical");
         assert_eq!(record.source, "test");
         assert!(record.location.as_deref().unwrap().starts_with(file!()));
@@ -430,6 +457,21 @@ mod tests {
         let _ = std::panic::catch_unwind(|| panic!("after a second installation"));
         assert!(other.lock().unwrap().is_empty());
         find(&seen, "::SinkUser");
+    }
+
+    #[test]
+    fn what_a_writer_raises_is_not_recorded() {
+        let seen = seen();
+        let result = std::panic::catch_unwind(|| {
+            unless_recording(|| {
+                let _e = SinkInternal::new("inside a writer");
+                panic!("inside a writer");
+            })
+        });
+        assert!(result.is_err());
+        assert!(latest(&seen, |r| r.message.contains("inside a writer")).is_none());
+        let _e = SinkInternal::new("after a writer");
+        assert!(latest(&seen, |r| r.message == "Sink failed: after a writer.").is_some());
     }
 
     #[test]
