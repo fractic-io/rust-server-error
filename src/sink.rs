@@ -11,7 +11,7 @@
 use std::{
     cell::Cell,
     panic::{self, Location, PanicHookInfo},
-    sync::{Arc, OnceLock},
+    sync::OnceLock,
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -21,27 +21,6 @@ use crate::{ServerErrorBehaviour, ServerErrorTag, ServerErrorTrait};
 
 // Definitions.
 // ----------------------------------------------------------------------------
-
-/// What the sink sees: the parts of the error being built, borrowed; copy
-/// out what must outlive the call (`ErrorRecord::from_event` does). Plain
-/// fields rather than the error trait object, so the CLI error family of
-/// `fractic-cli-scaffolding` reports through the same sink.
-#[derive(Debug, Clone, Copy)]
-pub struct ErrorEvent<'a> {
-    /// `module_path!()::TypeName` of the error struct: the grouping key
-    /// across runs, versions and machines.
-    pub fingerprint: &'a str,
-    /// The unformatted message template, for grouping and triage.
-    pub template: &'a str,
-    pub kind: ErrorKind,
-    /// Where the constructor was called.
-    pub location: &'a Location<'a>,
-    pub message: &'a str,
-    pub debug: Option<&'a str>,
-    /// The error's captured context: `file; line;`, a backtrace, or
-    /// `OMITTED`.
-    pub context: &'a str,
-}
 
 /// The classification carried by the defining macro; `Cli` is a failure in
 /// a `fractic-cli-scaffolding` CLI's own flows (a local I/O error, a prompt
@@ -79,8 +58,6 @@ impl ErrorKind {
         }
     }
 }
-
-pub type ErrorSink = Box<dyn Fn(ErrorEvent<'_>) + Send + Sync + 'static>;
 
 /// Where records come from: the same for every record of a process.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -141,35 +118,29 @@ const MAX_BACKTRACE_CHARS: usize = 4000;
 // Public interface.
 // ----------------------------------------------------------------------------
 
-static SINK: OnceLock<ErrorSink> = OnceLock::new();
-
-/// Installs the process-wide sink. A second call is ignored and returns
-/// `false`; the first sink stays.
-pub fn install_error_sink(sink: ErrorSink) -> bool {
-    SINK.set(sink).is_ok()
-}
-
-/// Hands every error and panic of the process from now on to `write`, as an
-/// `ErrorRecord` stamped with `origin`: installs the sink, and a panic hook
-/// that writes the panic's record before running the hook it replaces. When a
-/// sink is installed already, nothing changes. An error or panic raised
-/// inside `write` is dropped, not handed to `write` again.
-pub fn install_error_records(
+/// Installs the process-wide sink: from now on, every error constructed and
+/// every panic reaches `write` as an `ErrorRecord` stamped with `origin`. The
+/// panic hook it sets runs the hook it replaces after writing. A second call
+/// changes nothing. An error or panic raised inside `write` is dropped, not
+/// handed to `write` again.
+pub fn install_error_sink(
     origin: ErrorOrigin,
     write: impl Fn(ErrorRecord) + Send + Sync + 'static,
 ) {
-    let write = Arc::new(write);
-    let installed = install_error_sink(Box::new({
-        let write = write.clone();
-        let origin = origin.clone();
-        move |event| write(ErrorRecord::from_event(&event, &origin))
-    }));
-    if !installed {
+    if SINK
+        .set(Sink {
+            origin,
+            write: Box::new(write),
+        })
+        .is_err()
+    {
         return;
     }
     let previous = panic::take_hook();
     panic::set_hook(Box::new(move |info| {
-        unless_recording(|| write(ErrorRecord::from_panic(info, &origin)));
+        if let Some(sink) = SINK.get() {
+            unless_recording(|| (sink.write)(ErrorRecord::from_panic(info, &sink.origin)));
+        }
         previous(info);
     }));
 }
@@ -187,22 +158,21 @@ pub fn __report(
     context: &str,
 ) {
     if let Some(sink) = SINK.get() {
-        unless_recording(|| {
-            sink(ErrorEvent {
-                fingerprint,
-                template,
-                kind,
-                location,
-                message,
-                debug,
-                context,
-            })
-        });
+        let event = ErrorEvent {
+            fingerprint,
+            template,
+            kind,
+            location,
+            message,
+            debug,
+            context,
+        };
+        unless_recording(|| (sink.write)(ErrorRecord::from_event(&event, &sink.origin)));
     }
 }
 
 impl ErrorRecord {
-    pub fn from_event(event: &ErrorEvent<'_>, origin: &ErrorOrigin) -> Self {
+    fn from_event(event: &ErrorEvent<'_>, origin: &ErrorOrigin) -> Self {
         let location = format!("{}:{}", event.location.file(), event.location.line());
         let plain_context = format!("{}; {};", event.location.file(), event.location.line());
         let backtrace = (event.context != "OMITTED" && event.context != plain_context)
@@ -229,8 +199,7 @@ impl ErrorRecord {
         }
     }
 
-    /// A record for a panic, from inside a panic hook.
-    pub fn from_panic(info: &PanicHookInfo<'_>, origin: &ErrorOrigin) -> Self {
+    fn from_panic(info: &PanicHookInfo<'_>, origin: &ErrorOrigin) -> Self {
         let payload = info.payload();
         let message = payload
             .downcast_ref::<&str>()
@@ -262,6 +231,35 @@ impl ErrorRecord {
         serde_json::to_string(self).unwrap_or_default()
     }
 }
+
+// Internal.
+// ----------------------------------------------------------------------------
+
+/// The parts of an error being built, as `__report` receives them: plain
+/// fields rather than the error trait object, so the CLI error family of
+/// `fractic-cli-scaffolding` reports through the same sink.
+struct ErrorEvent<'a> {
+    /// `module_path!()::TypeName` of the error struct: the grouping key
+    /// across runs, versions and machines.
+    fingerprint: &'a str,
+    /// The unformatted message template, for grouping and triage.
+    template: &'a str,
+    kind: ErrorKind,
+    /// Where the constructor was called.
+    location: &'a Location<'a>,
+    message: &'a str,
+    debug: Option<&'a str>,
+    /// The error's captured context: `file; line;`, a backtrace, or
+    /// `OMITTED`.
+    context: &'a str,
+}
+
+struct Sink {
+    origin: ErrorOrigin,
+    write: Box<dyn Fn(ErrorRecord) + Send + Sync>,
+}
+
+static SINK: OnceLock<Sink> = OnceLock::new();
 
 // Helpers.
 // ----------------------------------------------------------------------------
@@ -358,7 +356,7 @@ mod tests {
         SEEN.get_or_init(|| {
             let seen: Seen = Default::default();
             let sink_seen = seen.clone();
-            install_error_records(origin(), move |record| {
+            install_error_sink(origin(), move |record| {
                 sink_seen.lock().unwrap().push(record);
             });
             seen
@@ -450,7 +448,7 @@ mod tests {
         let seen = seen();
         let other: Seen = Default::default();
         let other_seen = other.clone();
-        install_error_records(origin(), move |record| {
+        install_error_sink(origin(), move |record| {
             other_seen.lock().unwrap().push(record);
         });
         let _e = SinkUser::new();
