@@ -134,8 +134,17 @@ pub fn install_error_sink(
     }));
 }
 
-/// Called by the error-defining macros (`define_server_error!` here,
-/// `define_cli_error!` in `fractic-cli-scaffolding`). Not for direct use.
+/// Records an error being built, when a sink is installed. Called by the
+/// error-defining macros (`define_server_error!` here, `define_cli_error!` in
+/// `fractic-cli-scaffolding`); not for direct use. It takes the error's parts
+/// rather than the error trait object, so that the CLI errors report through
+/// the same sink.
+///
+/// `fingerprint` is `module_path!()::TypeName` of the error struct, the
+/// grouping key across runs, versions and machines. `template` is the
+/// unformatted message, for grouping and triage. `location` is where the
+/// constructor was called, and `context` the error's captured context:
+/// `file; line;`, a backtrace, or `OMITTED`.
 #[doc(hidden)]
 pub fn __report(
     fingerprint: &str,
@@ -146,31 +155,19 @@ pub fn __report(
     debug: Option<&str>,
     context: &str,
 ) {
-    if let Some(sink) = SINK.get() {
-        let event = ErrorEvent {
-            fingerprint,
-            template,
-            kind,
-            location,
-            message,
-            debug,
-            context,
-        };
-        unless_recording(|| (sink.write)(ErrorRecord::from_event(&event, &sink.origin)));
-    }
-}
-
-impl ErrorRecord {
-    fn from_event(event: &ErrorEvent<'_>, origin: &ErrorOrigin) -> Self {
-        let location = format!("{}:{}", event.location.file(), event.location.line());
-        let plain_context = format!("{}; {};", event.location.file(), event.location.line());
-        let backtrace = (event.context != "OMITTED" && event.context != plain_context)
-            .then(|| truncate(event.context, MAX_BACKTRACE_CHARS));
-        let debug = match event.kind {
+    let Some(sink) = SINK.get() else {
+        return;
+    };
+    unless_recording(|| {
+        let plain_context = format!("{}; {};", location.file(), location.line());
+        let backtrace = (context != "OMITTED" && context != plain_context)
+            .then(|| truncate(context, MAX_BACKTRACE_CHARS));
+        let debug = match kind {
             ErrorKind::Sensitive => None,
-            _ => event.debug.map(|d| truncate(d, MAX_DEBUG_CHARS)),
+            _ => debug.map(|d| truncate(d, MAX_DEBUG_CHARS)),
         };
-        Self {
+        let origin = &sink.origin;
+        (sink.write)(ErrorRecord {
             v: ERROR_RECORD_VERSION,
             ts: now_rfc3339(),
             source: origin.source.clone(),
@@ -178,16 +175,18 @@ impl ErrorRecord {
             entry: origin.entry.clone(),
             version: origin.version.clone(),
             request: None,
-            kind: event.kind,
-            fingerprint: event.fingerprint.to_owned(),
-            template: Some(event.template.to_owned()),
-            message: truncate(event.message, MAX_MESSAGE_CHARS),
+            kind,
+            fingerprint: fingerprint.to_owned(),
+            template: Some(template.to_owned()),
+            message: truncate(message, MAX_MESSAGE_CHARS),
             debug,
-            location: Some(location),
+            location: Some(format!("{}:{}", location.file(), location.line())),
             backtrace,
-        }
-    }
+        })
+    });
+}
 
+impl ErrorRecord {
     fn from_panic(info: &PanicHookInfo<'_>, origin: &ErrorOrigin) -> Self {
         let payload = info.payload();
         let message = payload
@@ -223,25 +222,6 @@ impl ErrorRecord {
 
 // Internal.
 // ----------------------------------------------------------------------------
-
-/// The parts of an error being built, as `__report` receives them: plain
-/// fields rather than the error trait object, so the CLI error family of
-/// `fractic-cli-scaffolding` reports through the same sink.
-struct ErrorEvent<'a> {
-    /// `module_path!()::TypeName` of the error struct: the grouping key
-    /// across runs, versions and machines.
-    fingerprint: &'a str,
-    /// The unformatted message template, for grouping and triage.
-    template: &'a str,
-    kind: ErrorKind,
-    /// Where the constructor was called.
-    location: &'a Location<'a>,
-    message: &'a str,
-    debug: Option<&'a str>,
-    /// The error's captured context: `file; line;`, a backtrace, or
-    /// `OMITTED`.
-    context: &'a str,
-}
 
 struct Sink {
     origin: ErrorOrigin,
