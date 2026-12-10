@@ -8,3 +8,7 @@ edition = "2021"
 colored = "^3.1.1"
 serde = { version = "^1.0.203", features = ["derive"] }
 serde_json = "^1.0.117"
+
+[lints.clippy]
+# Constructing an error reports it, so a fallback must be built only when it is taken.
+or_fun_call = "warn"
