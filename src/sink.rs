@@ -137,8 +137,8 @@ pub fn install_error_sink(
 /// Records an error being built, when a sink is installed. Called by the
 /// error-defining macros (`define_server_error!` here, `define_cli_error!` in
 /// `fractic-cli-scaffolding`); not for direct use. It takes the error's parts
-/// rather than the error trait object, so that the CLI errors report through
-/// the same sink.
+/// rather than the error, so that errors that are not a `ServerError`, such as
+/// those of `define_cli_error!`, report through the same sink.
 ///
 /// `fingerprint` is `module_path!()::TypeName` of the error struct, the
 /// grouping key across runs, versions and machines. `template` is the
