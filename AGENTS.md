@@ -2,8 +2,9 @@
 
 The error type every Fractic Rust crate returns: `ServerError = Box<dyn
 ServerErrorTrait>`, the `define_*_error!` macros that declare an error struct
-with `::new(..)` and `::with_debug(.., &cause)`, and the process-wide sink
-every constructor reports to.
+with `::new(..)` and `::with_debug(.., &cause)`, `define_warning!` for what
+the code handles but someone should know about, and the process-wide sink
+every constructor and warning reports to.
 
 - `src/hdr/mod.rs` is the public interface: it names every export, and
   clients import them from the crate root. `README.md` is also the rustdoc

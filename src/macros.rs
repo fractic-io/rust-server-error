@@ -209,3 +209,58 @@ macro_rules! define_temporary_error {
         );
     };
 }
+
+/// Defines a warning, which `Name::report(..)` and `Name::report_with_debug(..,
+/// &cause)` hand to the error sink as a record of kind `warning`. The type has
+/// no values, so a warning is never returned.
+#[macro_export]
+macro_rules! define_warning {
+    ($name:ident, $msg:expr) => {
+        $crate::define_warning!($name, $msg, {});
+    };
+    ($name:ident, $msg:expr, { $($arg:ident : $argtype:ty),* $(,)? }) => {
+        pub enum $name {}
+
+        impl $name {
+            /// Stable grouping key: `module_path!()::TypeName`.
+            pub const FINGERPRINT: &str = concat!(module_path!(), "::", stringify!($name));
+
+            #[allow(
+                dead_code,
+                reason = "every warning gets both reporters and may be reported with only one"
+            )]
+            #[track_caller]
+            pub fn report($($arg: $argtype),*) {
+                $crate::__report(
+                    Self::FINGERPRINT,
+                    $msg,
+                    $crate::ErrorKind::Warning,
+                    ::std::panic::Location::caller(),
+                    &format!($msg, $($arg = $arg),*),
+                    None,
+                    "OMITTED",
+                );
+            }
+
+            #[allow(
+                dead_code,
+                reason = "every warning gets both reporters and may be reported with only one"
+            )]
+            #[track_caller]
+            pub fn report_with_debug<D>($($arg: $argtype,)* debug: &D)
+            where
+                D: ::std::fmt::Debug,
+            {
+                $crate::__report(
+                    Self::FINGERPRINT,
+                    $msg,
+                    $crate::ErrorKind::Warning,
+                    ::std::panic::Location::caller(),
+                    &format!($msg, $($arg = $arg),*),
+                    Some(&format!("{:?}", debug)),
+                    "OMITTED",
+                );
+            }
+        }
+    };
+}
