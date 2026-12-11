@@ -9,6 +9,7 @@ repository = "https://github.com/fractic-io/rust-server-error"
 readme = "README.md"
 keywords = ["error", "error-handling", "server", "api"]
 categories = ["rust-patterns"]
+exclude = ["/AGENTS.md", "/CLAUDE.md", "/_"]
 
 [dependencies]
 colored = "^3.1.1"
