@@ -5,9 +5,9 @@ ServerErrorTrait>`, the `define_*_error!` macros that declare an error struct
 with `::new(..)` and `::with_debug(.., &cause)`, and the process-wide sink
 every constructor reports to.
 
-- `src/hdr/mod.rs` is the public interface: it lists every name a client can
-  import, and `lib.rs` re-exports it at the crate root. Code can move behind
-  it freely; a name added, renamed or removed there changes the interface.
+- `src/hdr/mod.rs` is the public interface: it names every export, and
+  clients import them from the crate root. `README.md` is also the rustdoc
+  front page, so `cargo test` compiles its examples.
 - A change to the trait or macro signatures is breaking for every crate and
   usually needs follow-up PRs in `fractic-cli-scaffolding` (`CliError` wraps
   these) and the AWS wrappers.
