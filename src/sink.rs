@@ -1,8 +1,8 @@
 //! A process-wide observer of every `ServerError` at the moment it is
-//! constructed, and the record it turns into. Binaries install one sink at
-//! startup (a CLI appends to a journal, a Lambda prints a JSON line);
-//! libraries never install one. Without a sink, construction costs one
-//! atomic load.
+//! constructed and of every warning at the moment it is reported, and the
+//! record each turns into. Binaries install one sink at startup (a CLI
+//! appends to a journal, a Lambda prints a JSON line); libraries never
+//! install one. Without a sink, construction costs one atomic load.
 //!
 //! Capturing at construction rather than where an error is displayed is
 //! deliberate: it also sees the errors a caller swallows or downgrades, which
@@ -23,7 +23,8 @@ use crate::{ServerErrorBehaviour, ServerErrorTag, ServerErrorTrait};
 // ----------------------------------------------------------------------------
 
 /// The kind of error a record holds, written in lowercase. A `ServerError`'s
-/// kind follows from its tag and behaviour (`ErrorKind::of`).
+/// kind follows from its tag and behaviour (`ErrorKind::of`); a record of a
+/// `define_warning!` type is a `Warning`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ErrorKind {
@@ -32,6 +33,9 @@ pub enum ErrorKind {
     Client,
     Sensitive,
     User,
+    /// Something the code noticed and handled that someone should know
+    /// about: not a failure, so no `ServerError` exists for it.
+    Warning,
 }
 
 impl ErrorKind {
@@ -61,7 +65,7 @@ pub struct ErrorOrigin {
     pub version: Option<String>,
 }
 
-/// One tracked error, as every source writes it: a JSON object per line in a
+/// One tracked error or warning, as every source writes it: a JSON object per line in a
 /// CloudWatch log group, with the same keys whether it came from a Rust
 /// process, a Lambda or a client. `v` is the envelope version.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -88,7 +92,7 @@ pub struct ErrorRecord {
     /// The `with_debug` cause. Dropped for sensitive errors.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub debug: Option<String>,
-    /// `file:line` of the constructor call.
+    /// `file:line` of the call that built the error or reported the warning.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub location: Option<String>,
     /// The captured backtrace, when the error's context is one.
@@ -107,8 +111,8 @@ const MAX_BACKTRACE_CHARS: usize = 4000;
 // Public interface.
 // ----------------------------------------------------------------------------
 
-/// Installs the process-wide sink: from now on, every error constructed and
-/// every panic reaches `write` as an `ErrorRecord` stamped with `origin`. The
+/// Installs the process-wide sink: from now on, every error constructed,
+/// every warning reported and every panic reaches `write` as an `ErrorRecord` stamped with `origin`. The
 /// panic hook it sets runs the hook it replaces after writing. A second call
 /// changes nothing. An error or panic raised inside `write` is dropped, not
 /// handed to `write` again.
@@ -134,17 +138,18 @@ pub fn install_error_sink(
     }));
 }
 
-/// Records an error being built, when a sink is installed. Called by the
-/// error-defining macros (`define_server_error!` here, `define_cli_error!` in
-/// `fractic-cli-scaffolding`); not for direct use. It takes the error's parts
-/// rather than the error, so that errors that are not a `ServerError`, such as
-/// those of `define_cli_error!`, report through the same sink.
+/// Records an error being built or a warning being reported, when a sink is
+/// installed. Called by the defining macros (`define_server_error!` and
+/// `define_warning!` here, `define_cli_error!` in `fractic-cli-scaffolding`);
+/// not for direct use. It takes the error's parts rather than the error, so
+/// that what is not a `ServerError`, such as a warning or an error of
+/// `define_cli_error!`, reports through the same sink.
 ///
-/// `fingerprint` is `module_path!()::TypeName` of the error struct, the
+/// `fingerprint` is `module_path!()::TypeName` of the defined type, the
 /// grouping key across runs, versions and machines. `template` is the
 /// unformatted message, for grouping and triage. `location` is where the
-/// constructor was called, and `context` the error's captured context:
-/// `file; line;`, a backtrace, or `OMITTED`.
+/// constructor or reporter was called, and `context` the error's captured
+/// context: `file; line;`, a backtrace, or `OMITTED`.
 #[doc(hidden)]
 pub fn __report(
     fingerprint: &str,
@@ -303,7 +308,7 @@ mod tests {
     use super::*;
     use crate::{
         define_client_error, define_critical_error, define_internal_error, define_sensitive_error,
-        define_temporary_error, define_user_error,
+        define_temporary_error, define_user_error, define_warning,
     };
 
     define_internal_error!(SinkInternal, "Sink failed: {what}.", { what: &str });
@@ -468,6 +473,39 @@ mod tests {
         assert!(latest(&seen, |r| r.message.contains("inside a writer")).is_none());
         let _e = SinkInternal::new("after a writer");
         assert!(latest(&seen, |r| r.message == "Sink failed: after a writer.").is_some());
+    }
+
+    #[test]
+    fn a_reported_warning_is_a_warning_record_at_the_call() {
+        define_warning!(StrayItems, "Found {count} stray items.", { count: usize });
+        let seen = seen();
+        StrayItems::report(3);
+        let line = line!() - 1;
+        StrayItems::report_with_debug(4, &["A", "B"]);
+        let records: Vec<_> = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r.fingerprint.ends_with("::StrayItems"))
+            .cloned()
+            .collect();
+        assert_eq!(records.len(), 2);
+        let first = &records[0];
+        assert_eq!(first.kind, ErrorKind::Warning);
+        assert_eq!(
+            first.template.as_deref(),
+            Some("Found {count} stray items.")
+        );
+        assert_eq!(first.message, "Found 3 stray items.");
+        assert_eq!(first.debug, None);
+        assert_eq!(first.backtrace, None);
+        assert_eq!(
+            first.location.as_deref(),
+            Some(&*format!("{}:{line}", file!()))
+        );
+        assert_eq!(records[1].debug.as_deref(), Some(r#"["A", "B"]"#));
+        let json: serde_json::Value = serde_json::from_str(&first.to_json_line()).unwrap();
+        assert_eq!(json["kind"], "warning");
     }
 
     #[test]
