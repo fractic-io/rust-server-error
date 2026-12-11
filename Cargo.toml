@@ -1,6 +1,6 @@
 [package]
 name = "fractic-server-error"
-version = "0.6.0-beta.1"
+version = "0.6.0"
 authors = ["Mart van Buren <mart@fractic.io>"]
 edition = "2021"
 description = "An error type for servers and CLIs: each error is declared with its message and with how an API answers it."
