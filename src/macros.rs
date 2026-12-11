@@ -210,12 +210,9 @@ macro_rules! define_temporary_error {
     };
 }
 
-/// Defines a warning: a situation the code handles, but that someone should
-/// know about (data repaired on the way, a fallback taken, a request that
-/// should not happen). `Name::report(..)` and `Name::report_with_debug(..,
-/// &cause)` hand it to the error sink as a record of kind `warning`, with the
-/// same fingerprint, template and location an error's record has. A warning
-/// is never returned: the type has no values.
+/// Defines a warning, which `Name::report(..)` and `Name::report_with_debug(..,
+/// &cause)` hand to the error sink as a record of kind `warning`. The type has
+/// no values, so a warning is never returned.
 #[macro_export]
 macro_rules! define_warning {
     ($name:ident, $msg:expr) => {

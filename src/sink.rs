@@ -65,9 +65,9 @@ pub struct ErrorOrigin {
     pub version: Option<String>,
 }
 
-/// One tracked error or warning, as every source writes it: a JSON object per line in a
-/// CloudWatch log group, with the same keys whether it came from a Rust
-/// process, a Lambda or a client. `v` is the envelope version.
+/// One tracked error or warning, as every source writes it: a JSON object per
+/// line in a CloudWatch log group, with the same keys whether it came from a
+/// Rust process, a Lambda or a client. `v` is the envelope version.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ErrorRecord {
     pub v: u8,
@@ -89,7 +89,8 @@ pub struct ErrorRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub template: Option<String>,
     pub message: String,
-    /// The `with_debug` cause. Dropped for sensitive errors.
+    /// The cause given to `with_debug` or `report_with_debug`. Dropped for
+    /// sensitive errors.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub debug: Option<String>,
     /// `file:line` of the call that built the error or reported the warning.
@@ -112,10 +113,10 @@ const MAX_BACKTRACE_CHARS: usize = 4000;
 // ----------------------------------------------------------------------------
 
 /// Installs the process-wide sink: from now on, every error constructed,
-/// every warning reported and every panic reaches `write` as an `ErrorRecord` stamped with `origin`. The
-/// panic hook it sets runs the hook it replaces after writing. A second call
-/// changes nothing. An error or panic raised inside `write` is dropped, not
-/// handed to `write` again.
+/// every warning reported and every panic reaches `write` as an `ErrorRecord`
+/// stamped with `origin`. The panic hook it sets runs the hook it replaces
+/// after writing. A second call changes nothing. An error or panic raised
+/// inside `write` is dropped, not handed to `write` again.
 pub fn install_error_sink(
     origin: ErrorOrigin,
     write: impl Fn(ErrorRecord) + Send + Sync + 'static,
