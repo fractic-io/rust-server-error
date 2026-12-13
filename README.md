@@ -58,6 +58,29 @@ An error is recorded when it is built, not when it is returned. Build a
 fallback error in a closure (`ok_or_else(|| X::new())`), or it is recorded on
 success as well. Libraries never install a sink.
 
+### Warnings
+
+A situation the code handles, but that someone should know about (data
+repaired on the way, a fallback taken, a request that should not happen), is
+a warning. It is declared like an error and reported where it is noticed:
+
+```rust
+use fractic_server_error::define_warning;
+
+define_warning!(StaleEntriesDropped, "Dropped {count} stale cache entries.", { count: usize });
+
+fn load_cache(stale: usize) {
+    if stale > 0 {
+        StaleEntriesDropped::report(stale);
+    }
+}
+```
+
+`X::report(..)` and `X::report_with_debug(.., &cause)` hand the sink a record
+of kind `warning`, with the fingerprint, template and location an error's
+record has. A warning type has no values, so it is never returned or
+answered to a caller.
+
 ## Status
 
 Beta. The interface is the crate root: every public name is imported as

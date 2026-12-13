@@ -1,6 +1,6 @@
 //! The crate's public interface. Every name a client imports is listed here
-//! and reached at the crate root; the `define_*_error!` macros are exported
-//! there by `#[macro_export]`.
+//! and reached at the crate root; the `define_*_error!` macros and
+//! `define_warning!` are exported there by `#[macro_export]`.
 
 // The error type.
 pub use crate::server_error::{
@@ -21,6 +21,6 @@ pub use crate::sink::{
     PANIC_FINGERPRINT,
 };
 
-// Called by the expansion of the error-defining macros.
+// Called by the expansion of the defining macros.
 #[doc(hidden)]
 pub use crate::sink::__report;
